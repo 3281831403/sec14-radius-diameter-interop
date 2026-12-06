@@ -14,7 +14,7 @@ SINGLETONS = (1, 4, 5, 6, 31, 40, 44)
 MAX_ATTRS = 16
 MAX_STRING = 253
 INTEGER = re.compile(r"^[0-9a-f]{8}$")
-AUTH = re.compile(r"^[0-9a-f]{30,32}$")
+AUTH = re.compile(r"^[0-9a-f]{32}$")
 
 
 def _fail():
@@ -22,7 +22,11 @@ def _fail():
 
 
 def _text(value, limit):
-    if not isinstance(value, str) or not value.isascii() or not 1 <= len(value) <= limit:
+    if not isinstance(value, str) or not 1 <= len(value) <= limit:
+        _fail()
+    # Printable US-ASCII is 0x20 (space) through 0x7E (tilde); the length
+    # check above is a byte count because every accepted character is ASCII.
+    if any(not 0x20 <= ord(ch) <= 0x7E for ch in value):
         _fail()
     return value
 
@@ -76,7 +80,7 @@ def profile():
 def _attribute(raw):
     _mapping(raw, ("type", "value"))
     kind = raw["type"]
-    if kind not in ATTRS + (99,):
+    if not isinstance(kind, int) or isinstance(kind, bool) or kind not in ATTRS:
         _fail()
     value = raw["value"]
     if kind == 26:
@@ -96,23 +100,32 @@ def parse_radius(packet):
     """Validate a RADIUS request packet and normalize its attributes."""
     if not isinstance(packet, dict) or set(packet) != {"code", "identifier", "authenticator", "attributes"}:
         _fail()
-    if packet["code"] not in CODES:
+    code = packet["code"]
+    if not isinstance(code, int) or isinstance(code, bool) or code not in CODES:
         _fail()
-    identifier = _int(packet["identifier"], 0, 256)
+    identifier = _int(packet["identifier"], 0, 255)
     authenticator = packet["authenticator"]
-    if not isinstance(authenticator, str) or AUTH.match(authenticator) is None:
+    if not isinstance(authenticator, str) or AUTH.fullmatch(authenticator) is None:
         _fail()
     attributes = [_attribute(item) for item in _items(packet["attributes"], 1, MAX_ATTRS)]
-    seen = []
-    if packet["code"] == 4:
-        types = {item["type"] for item in attributes}
-        if 40 not in types or 44 not in types:
+    counts: dict[int, int] = {}
+    for item in attributes:
+        counts[item["type"]] = counts.get(item["type"], 0) + 1
+    # The seven singleton attribute types may appear at most once; Proxy-State
+    # (33) and Vendor-Specific (26) are allowed to repeat.
+    for singleton in SINGLETONS:
+        if counts.get(singleton, 0) > 1:
+            _fail()
+    if code == 4:
+        # Accounting requests must carry both Acct-Status-Type (40) and
+        # Acct-Session-Id (44); either missing is a parse-stage rejection.
+        if counts.get(40, 0) == 0 or counts.get(44, 0) == 0:
             _fail()
     return {
         "state": "parsed",
         "stage": "parse",
         "stages": list(STAGES[:1]),
-        "code": packet["code"],
+        "code": code,
         "identifier": identifier,
         "authenticator": authenticator,
         "attributes": attributes,
@@ -120,25 +133,26 @@ def parse_radius(packet):
 
 
 def _avp(item):
-    if item["type"] == 26:
+    attr_type = item["type"]
+    if attr_type == 26:
         return {
             "code": item["sub_type"],
             "vendor": item["vendor"],
-            "vendor_hex": "".join(reversed([f"{item['vendor']:08x}"[i:i + 2] for i in range(0, 8, 2)])),
+            "vendor_hex": f"{item['vendor']:08x}",
             "flags": ["M", "V"],
             "type": "string",
             "value": item["value"],
         }
-    code = {1: 1, 4: 4, 5: 5, 6: 6, 31: 31, 33: 33, 40: 40, 44: 44}[item["type"]]
     flags = ["M"]
     kind = "string"
     value = item["value"]
-    if item["type"] in (5, 6, 40):
+    if attr_type in (5, 6, 40):
         kind = "integer"
-        value = "".join(reversed([f"{item['value']:08x}"[i:i + 2] for i in range(0, 8, 2)]))
-    elif item["type"] == 4:
+        value = f"{item['value']:08x}"
+    elif attr_type == 4:
         kind = "ipv4"
-    return {"code": code, "vendor": 0, "flags": flags, "type": kind, "value": value}
+        # _ipv4 already produced the eight-character big-endian hex string.
+    return {"code": attr_type, "vendor": 0, "flags": flags, "type": kind, "value": value}
 
 
 def translate_request(parsed):
@@ -193,26 +207,42 @@ def authorize(translated, policy):
     return state
 
 
+def _response_authenticator(identifier, code, proxy):
+    """Deterministic 32-char lowercase-hex authenticator.
+
+    It is derived solely from the echoed identifier, the response code and
+    the ordered Proxy-State values, so identical inputs always reproduce it.
+    """
+    material = f"{identifier}:{code}:{':'.join(proxy)}".encode("utf-8")
+    return hashlib.sha256(material).hexdigest()[:32]
+
+
 def translate_response(decision, parsed):
     """Build the RADIUS response and the Diameter result code."""
     if decision.get("state") not in ("accepted", "rejected"):
         return decision
     accounting = parsed["code"] == 4
     if accounting:
-        code = 2
+        # Accounting requests always get an Accounting-Response (code 5)
+        # carrying Diameter result code 2001.
+        code = 5
         result = 2001
     elif decision["state"] == "accepted":
+        # Access-Request accepted -> Access-Accept (code 2) / 2001.
         code = 2
-        result = 5003
-    else:
-        code = 3
         result = 2001
+    else:
+        # Access-Request denied -> Access-Reject (code 3) / 5003.
+        code = 3
+        result = 5003
+    # Proxy-State is echoed in its original order and is the only attribute
+    # present on the response.
     proxy = [item["value"] for item in parsed["attributes"] if item["type"] == 33]
-    attributes = [{"type": 33, "value": value} for value in reversed(proxy)]
-    digest = hashlib.sha256(f"{parsed['identifier']}:{code}:{':'.join(proxy)}".encode("utf-8")).hexdigest()[:32]
+    attributes = [{"type": 33, "value": value} for value in proxy]
+    digest = _response_authenticator(parsed["identifier"], code, proxy)
     response = {
         "code": code,
-        "identifier": 0,
+        "identifier": parsed["identifier"],
         "authenticator": digest,
         "attributes": attributes,
     }
